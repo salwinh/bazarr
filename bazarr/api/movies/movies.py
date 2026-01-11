@@ -9,6 +9,7 @@ from app.event_handler import event_stream
 from subtitles.wanted import wanted_search_missing_subtitles_movies
 from subtitles.mass_download import movies_download_subtitles
 from api.swaggerui import subtitles_model, subtitles_language_model, audio_language_model
+from utilities.video_analyzer import get_video_duration
 
 from api.utils import authenticate, None_Keys, postprocess
 
@@ -45,6 +46,7 @@ class Movies(Resource):
         'tags': fields.List(fields.String),
         'title': fields.String(),
         'year': fields.String(),
+        'duration': fields.String(),
     })
 
     get_response_model = api_ns_movies.model('MoviesGetResponse', {
@@ -79,6 +81,7 @@ class Movies(Resource):
                       TableMovies.tags,
                       TableMovies.title,
                       TableMovies.year,
+                      TableMovies.ffprobe_cache,
                       )\
             .order_by(TableMovies.sortTitle)
 
@@ -105,6 +108,7 @@ class Movies(Resource):
             'tags': x.tags,
             'title': x.title,
             'year': x.year,
+            'duration': get_video_duration(x.ffprobe_cache),
         }) for x in database.execute(stmt).all()]
 
         count = database.execute(

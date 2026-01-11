@@ -162,7 +162,9 @@ declare namespace Item {
     MovieIdType &
     SubtitleType &
     MissingSubtitleType &
-    SceneNameType;
+    SceneNameType & {
+      duration?: string;
+    };
 
   type Episode = PathType &
     TitleType &
@@ -174,6 +176,7 @@ declare namespace Item {
     AudioLanguageType & {
       season: number;
       episode: number;
+      duration?: string;
     };
 
   type RefTracks = {

@@ -229,6 +229,11 @@ function ManualSearchView<T extends SupportType>(props: Props<T>) {
         icon={<FontAwesomeIcon icon={faInfoCircle}></FontAwesomeIcon>}
       >
         <Text size="sm">{item?.path}</Text>
+        {item?.duration && (
+          <Text size="sm" c="dimmed">
+            Duration: {item.duration}
+          </Text>
+        )}
         <Divider hidden={!bSceneNameAvailable} my="xs"></Divider>
         <Code hidden={!bSceneNameAvailable}>{item?.sceneName}</Code>
       </Alert>
