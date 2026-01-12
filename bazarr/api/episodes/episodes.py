@@ -4,6 +4,7 @@ from flask_restx import Resource, Namespace, reqparse, fields, marshal
 
 from app.database import TableEpisodes, database, select
 from api.swaggerui import subtitles_model, subtitles_language_model, audio_language_model
+from utilities.video_analyzer import get_video_duration
 
 from ..utils import authenticate, postprocess
 
@@ -34,6 +35,7 @@ class Episodes(Resource):
         'subtitles': fields.Nested(get_subtitles_model),
         'title': fields.String(),
         'sceneName': fields.String(),
+        'duration': fields.String(),
     })
 
     @authenticate
@@ -59,6 +61,7 @@ class Episodes(Resource):
                 TableEpisodes.subtitles,
                 TableEpisodes.title,
                 TableEpisodes.sceneName,
+                TableEpisodes.ffprobe_cache,
             )
 
         if len(episodeId) > 0:
@@ -87,4 +90,5 @@ class Episodes(Resource):
                 'subtitles': x.subtitles,
                 'title': x.title,
                 'sceneName': x.sceneName,
+                'duration': get_video_duration(x.ffprobe_cache),
                 }) for x in stmt_query], self.get_response_model, envelope='data')

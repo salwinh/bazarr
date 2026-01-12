@@ -13,6 +13,31 @@ from utilities.path_mappings import path_mappings
 from knowit.api import know, KnowitException
 
 
+def get_video_duration(ffprobe_cache, file_size=None):
+    """Extract duration from ffprobe cache as HH:MM:SS string.
+    
+    @param ffprobe_cache: Pickled ffprobe/mediainfo data from database
+    @param file_size: Optional file size for cache validation
+    @return: Duration string in HH:MM:SS format or None
+    """
+    if not ffprobe_cache:
+        return None
+    try:
+        data = pickle.loads(ffprobe_cache)
+        for provider in ['ffprobe', 'mediainfo']:
+            if provider in data and data[provider]:
+                duration = data[provider].get('duration')
+                if duration:
+                    # Convert timedelta to HH:MM:SS
+                    total_seconds = int(duration.total_seconds())
+                    hours, remainder = divmod(total_seconds, 3600)
+                    minutes, seconds = divmod(remainder, 60)
+                    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    except Exception:
+        pass
+    return None
+
+
 def _handle_alpha3(detected_language: dict):
     alpha3 = detected_language["language"].alpha3
     custom = CustomLanguage.from_value(alpha3, "official_alpha3")

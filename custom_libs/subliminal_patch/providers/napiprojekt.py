@@ -14,16 +14,95 @@ from guessit import guessit
 
 logger = logging.getLogger(__name__)
 
+# Maximum pages to scrape (safety limit)
+MAX_PAGES = 20
+
 
 def fix_inconsistent_naming(title):
     return _fix_inconsistent_naming(title, {}, True)
 
 
+def _normalize_resolution(res_string):
+    """Convert resolution strings to standard format.
+    
+    Examples:
+        "1920x800" -> "1080p" (width-based)
+        "3840x1604" -> "2160p" 
+        "1280x534" -> "720p"
+        "1080p" -> "1080p"
+    """
+    if not res_string:
+        return None
+    
+    res_string = str(res_string).strip()
+    
+    # Already normalized (e.g., "1080p", "720p")
+    if re.match(r'^\d+p$', res_string):
+        return res_string
+    
+    # Parse WIDTHxHEIGHT format (e.g., "1920x800", "3840x1604")
+    match = re.match(r'(\d+)x(\d+)', res_string)
+    if match:
+        width = int(match.group(1))
+        # Map width to standard resolution
+        if width >= 3840:
+            return "2160p"
+        elif width >= 1920:
+            return "1080p"
+        elif width >= 1280:
+            return "720p"
+        elif width >= 720:
+            return "480p"
+        else:
+            return "sd"
+    
+    return None
+
+
+def _fps_match(video_fps, subtitle_fps):
+    """Check if FPS values match (with tolerance for common equivalents).
+    
+    Common equivalent FPS groups:
+    - 23.976, 23.98, 24.0 (film)
+    - 25.0 (PAL)
+    - 29.97, 30.0 (NTSC)
+    """
+    if not video_fps or not subtitle_fps:
+        return False
+    
+    try:
+        v_fps = float(video_fps)
+        s_fps = float(subtitle_fps)
+    except (ValueError, TypeError):
+        return False
+    
+    # Exact match
+    if abs(v_fps - s_fps) < 0.01:
+        return True
+    
+    # Film equivalents (23.976, 23.98, 24.0)
+    film_fps = {23.976, 23.98, 24.0}
+    if v_fps in film_fps or (23.9 <= v_fps <= 24.1):
+        if s_fps in film_fps or (23.9 <= s_fps <= 24.1):
+            return True
+    
+    # NTSC equivalents (29.97, 30.0)
+    ntsc_fps = {29.97, 30.0}
+    if v_fps in ntsc_fps or (29.9 <= v_fps <= 30.1):
+        if s_fps in ntsc_fps or (29.9 <= s_fps <= 30.1):
+            return True
+    
+    return False
+
+
 class NapiProjektSubtitle(_NapiProjektSubtitle):
-    def __init__(self, language, hash, release_info, matches=None):
+    def __init__(self, language, hash, release_info, matches=None,
+                 scraped_resolution=None, scraped_fps=None):
         super(NapiProjektSubtitle, self).__init__(language, hash)
         self.release_info = release_info
         self.matches = matches
+        self.scraped_resolution = scraped_resolution
+        self.scraped_fps = scraped_fps
 
     def __repr__(self):
         return '<%s %r [%s]>' % (
@@ -33,6 +112,24 @@ class NapiProjektSubtitle(_NapiProjektSubtitle):
         matches = super().get_matches(video)
         if self.matches is not None:
             matches |= self.matches
+        
+        # Add resolution match if scraped resolution matches video
+        if self.scraped_resolution and hasattr(video, 'resolution') and video.resolution:
+            video_res = _normalize_resolution(video.resolution)
+            scraped_res = _normalize_resolution(self.scraped_resolution)
+            if video_res and scraped_res and video_res == scraped_res:
+                matches.add('resolution')
+                logger.debug(f'Napiprojekt resolution MATCH: video={video_res}, subtitle={scraped_res}')
+            else:
+                logger.debug(f'Napiprojekt resolution NO match: video={video_res}, subtitle={scraped_res}')
+        
+        # Add video_codec match if FPS matches (FPS is a good indicator of matching encode)
+        if self.scraped_fps and hasattr(video, 'video_codec'):
+            video_fps = getattr(video, 'fps', None)
+            if video_fps and _fps_match(video_fps, self.scraped_fps):
+                matches.add('video_codec')  # Use video_codec as proxy for FPS match
+                logger.debug(f'Napiprojekt FPS MATCH: video={video_fps}, subtitle={self.scraped_fps}')
+        
         return matches
 
 
@@ -85,9 +182,10 @@ class NapiProjektProvider(_NapiProjektProvider):
                 if (subtitle := self.query(language, video.hashes.get('napiprojekt'))) is not None
             ]
 
-        # Scrape additional subtitles
+        # Scrape additional subtitles (with pagination)
         scraped_subtitles = flatten([self._scrape(video, language) for language in languages])
 
+        logger.info(f'Napiprojekt: Found {len(hash_subtitles)} hash subtitles and {len(scraped_subtitles)} scraped subtitles')
         return hash_subtitles + scraped_subtitles
 
     def download_subtitle(self, subtitle):
@@ -102,21 +200,51 @@ class NapiProjektProvider(_NapiProjektProvider):
 
         if title is None:
             return []
+        
         episode = f'-s{video.season:02d}e{video.episode:02d}' if isinstance(
             video, Episode) else ''
-        response = self.session.get(
-            f'https://www.napiprojekt.pl/napisy1,7,0-dla-{title}{episode}')
-        response.raise_for_status()
+        
+        all_subtitles = []
+        
+        # Fetch all pages
+        for page in range(1, MAX_PAGES + 1):
+            page_subtitles = self._scrape_page(video, language, title, episode, page, matches)
+            
+            if not page_subtitles:
+                # No more subtitles on this page, stop
+                logger.debug(f'Napiprojekt: No subtitles on page {page}, stopping pagination')
+                break
+            
+            all_subtitles.extend(page_subtitles)
+            logger.debug(f'Napiprojekt: Fetched {len(page_subtitles)} subtitles from page {page}')
+        
+        logger.info(f'Napiprojekt: Total {len(all_subtitles)} subtitles scraped for {title}')
+        return all_subtitles
+
+    def _scrape_page(self, video, language, title, episode, page, matches):
+        """Scrape a single page of subtitles."""
+        try:
+            # URL format: napisy{page},7,0-dla-{title}{episode}
+            url = f'https://www.napiprojekt.pl/napisy{page},7,0-dla-{title}{episode}'
+            response = self.session.get(url, timeout=15)
+            response.raise_for_status()
+        except Exception as e:
+            logger.warning(f'Napiprojekt: Failed to fetch page {page}: {e}')
+            return []
+        
         soup = BeautifulSoup(response.content, 'html.parser')
         subtitles = []
 
         # Find all rows with titles and napiprojekt links
         rows = soup.find_all("tr", title=True)
+        
+        if not rows:
+            return []
 
         for row in rows:
             for link in row.find_all('a'):
                 if 'class' in link.attrs and 'tableA' in link.attrs['class']:
-                    title = row['title']
+                    row_title = row['title']
                     hash = link.attrs['href'][len('napiprojekt:'):]
 
                     data = row.find_all('p')
@@ -127,8 +255,7 @@ class NapiProjektProvider(_NapiProjektProvider):
                     added = data[5].contents[0] if len(data) > 5 and data[5].contents else ""
 
                     if author == "":
-                        match = re.search(r"<b>Autor:</b> (.*?)\(", title)
-                        print(title)
+                        match = re.search(r"<b>Autor:</b> (.*?)\(", row_title)
                         if match:
                             author = match.group(1).strip()
                         else:
@@ -139,31 +266,31 @@ class NapiProjektProvider(_NapiProjektProvider):
                             continue
 
                     if self.only_real_names:
-                        # Check if `self.only_authors` contains exactly 2 uppercase letters and at least one lowercase letter
                         if not (re.match(r'^(?=(?:.*[A-Z]){2})(?=.*[a-z]).*$', author) or
                                 re.match(r'^\w+\s\w+$', author)):
                             continue
 
-                    match = re.search(r"<b>Video rozdzielczość:</b> (.*?)<", title)
+                    match = re.search(r"<b>Video rozdzielczość:</b> (.*?)<", row_title)
                     if match:
                         resolution = match.group(1).strip()
                     else:
                         resolution = ""
 
-                    match = re.search(r"<b>Video FPS:</b> (.*?)<", title)
+                    match = re.search(r"<b>Video FPS:</b> (.*?)<", row_title)
                     if match:
                         fps = match.group(1).strip()
                     else:
                         fps = ""
 
-                    added_lenght = "Autor: " + author + " | " + resolution + " | " + fps + " | " + size + " | " + added + " | " + length
+                    release_info = "Autor: " + author + " | " + resolution + " | " + fps + " | " + size + " | " + added + " | " + length
                     subtitles.append(
                         NapiProjektSubtitle(language,
                                             hash,
-                                            release_info=added_lenght,
-                                            matches=matches | ({'season', 'episode'} if episode else set())))
+                                            release_info=release_info,
+                                            matches=matches | ({'season', 'episode'} if episode else set()),
+                                            scraped_resolution=resolution,
+                                            scraped_fps=fps))
 
-        logger.debug(f'Found subtitles {subtitles}')
         return subtitles
 
     def _find_title(self, video):
